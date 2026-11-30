@@ -1,15 +1,20 @@
 # simply_3090
 
 Running local LLMs on a single 3090 / 3090 Ti (24 GB),
-stock llama.cpp (no custom engine patches), Docker. Each subfolder is one working setup,
-fully documented: what it is, why each flag exists, measured numbers, and
-scripts you can actually run on your own box.
+stock upstream engines (llama.cpp, plus Strata for the one model that streams
+its experts from RAM), Docker. No custom engine patches. Each subfolder is one
+working setup, fully documented: what it is, why each flag exists, measured
+numbers, and scripts you can actually run on your own box.
 
 ## Setups
 
 | Folder | What it runs | Highlights |
 |---|---|---|
 | [`qwen3.8-27b/`](qwen3.8-27b/) | Qwen3.8-27B (Q4_K_XL) + vision, **262k context**, vision offloaded to CPU, built-in MTP drafter | my go-to local coding setup (pi agent) — full 256k context on 24 GB; energy-optimised 350 W power cap with the measured underclock sweep behind it |
+| [`qwen3.8-flash-next/`](qwen3.8-flash-next/) | Qwen3.8-Flash-Next IQ3_S — 125B MoE, 10 active experts/token — + vision, **262k context** | a 125B MoE on one card: 84.5 GB of weights, hot experts in ~23.5 GB VRAM, the rest streamed from ~52 GB RAM; Strata 0.2.23, nine settings, no tuning |
+
+Both recipes default to port 8091 — run one at a time, or set `PORT` for the
+second.
 
 ## qwen3.8-27b at a glance
 

@@ -1,0 +1,78 @@
+# ===========================================================================
+# Qwen3.8-Flash-Next — single 24 GB card (RTX 3090 / 3090 Ti), full 262k context
+# ---------------------------------------------------------------------------
+# Model:     Qwen3.8-Flash-Next IQ3_S (GSQ-RCO), 2 shards + vision, 84.5 GB
+# Engine:    Strata 0.2.23 (cuda13) — upstream release, pinned, no patches
+# KV:        k8v4 (8-bit keys / 4-bit values, ~6.0 GB at 256k)
+# Context:   262,144  |  Slots: 1  |  Vision: GPU reader  |  Drafter: off
+#
+# ⚠️ THE WEIGHTS DO NOT FIT IN VRAM. 83.6 GB of GGUFs: hot experts on the card,
+#   the rest streamed from system RAM, and the 28.8 GB lookup table read from
+#   the SSD per token. Budget ~23.5 GB VRAM + ~50 GB RAM + 84.5 GB fast disk.
+#   Full measured record: ../README.md
+#
+# ⚠️ First start builds a prepared pack into the strata-data volume — expect a
+#   long first start. Later starts load the pack in ~45-60 s.
+#
+# Override defaults via .env or shell:
+#   API_KEY (required)  MODEL_DIR (./models)  PORT (8091)
+#   CONTEXT (256k)  KV (k8v4)  PARALLEL (1)  VISION (gpu)
+#   DRAFTING (off)  TUNE (skip)
+#
+# Quick start: ./scripts/start.sh
+# ===========================================================================
+services:
+  strata-qwen38-flash-next:
+    image: ghcr.io/niko1221/strata:0.2.23-cuda13
+    container_name: strata-qwen38-flash-next
+    # "no", not "unless-stopped": this container wants ~50 GB of RAM and has to
+    # be started deliberately (scripts/start.sh runs the preflight checks).
+    restart: "no"
+    ports:
+      - "0.0.0.0:${PORT:-8091}:8080"
+    environment:
+      # FAMILY + MODEL select the engine package and the build to load.
+      FAMILY: qwen
+      MODEL: iq3_s
+      MODEL_PATH: /models
+      # 262,144 tokens. "256k" is Strata's spelling of it.
+      CONTEXT: ${CONTEXT:-256k}
+      # One slot: each extra slot takes its own KV slice, and the 262k pool
+      # plus 50 GB of streamed experts leaves no room.
+      PARALLEL: ${PARALLEL:-1}
+      # k8v4 = 8-bit keys / 4-bit values: ~6.0 GB at 256k (int8 would be ~7.9 GB).
+      KV: ${KV:-k8v4}
+      # Vision encoder on the card (~1.4 GB reserved).
+      VISION: ${VISION:-gpu}
+      # No speculative drafter layer: the MoE is already fast, and the draft
+      # layer is a ~6 GB download on first start.
+      DRAFTING: ${DRAFTING:-off}
+      # Skip the first-start tuning pass.
+      TUNE: ${TUNE:-skip}
+      # Required. Strata refuses nothing without it, but neither does it
+      # protect the endpoint — set a real key, see ../README.md.
+      API_KEY: ${API_KEY:?set API_KEY in .env or the environment (see README)}
+    volumes:
+      - strata-data:/data
+      # Keeps the engine package, so restarts are ~30 s instead of re-fetching
+      # 466 MB.
+      - strata-components:/opt/strata/components
+      # The GGUF shards + vision projector, read-only. Flat folder, all three
+      # files visible to Strata.
+      - "${MODEL_DIR:-./models}:/models:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    shm_size: 2gb
+    # Unloading ~50 GB of weights takes a while; give it time to stop cleanly.
+    stop_grace_period: 2m
+
+volumes:
+  strata-data:
+  strata-components:
