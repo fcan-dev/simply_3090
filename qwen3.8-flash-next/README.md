@@ -24,9 +24,9 @@ the same card, the same port, the same OpenAI-compatible API as the
 | Vision | on, GPU reader (~1.4 GB reserved) |
 | Drafter | off |
 | VRAM | ~23.5 GB of 24.5 GB |
-| RAM | ~52 GB of 62 GB — the experts live here |
-| Power | card default (450 W on the Ti, 350 W on the 3090) — not swept |
-| Speed (measured) | 4,052 tok/s prefill at ~30k tokens; 5.46–13.13 s end-to-end on a fixed coding prompt, by thinking level |
+| RAM | ~55 GB of 62 GB — the experts live here |
+| Power | card default (450 W on the Ti, 350 W on the 3090); measured ~330 W decoding, ~430 W long prefill — not swept |
+| Speed (measured) | ~3,400 tok/s prefill, flat from 23k to 189k tokens; 65–83 tok/s decode, flat with depth; repeated prompts hit the prefix cache (TTFT 0.1 s) |
 | API | OpenAI-compatible on port 8091, bearer key required |
 
 ## Why IQ3_S
@@ -146,35 +146,61 @@ start is the fast one. `restart: "no"` is deliberate: this container wants
 
 ## Measured
 
-Single 3090 Ti, this exact compose, 262,144 ctx, 2026-11:
+Single 3090 Ti, 450 W limit (card default), this exact compose, 262,144 ctx,
+2026-11-30. Raw rows: [`bench/2026-11-30.json`](bench/2026-11-30.json);
+re-run with `./scripts/bench.py`.
 
 | Test | Result |
 |---|---|
-| Prefill, ~30k-token prompt | **4,052 tok/s** |
-| Fixed coding prompt, thinking off | 5.46 s end to end |
-| Fixed coding prompt, thinking low | 7.90 s |
-| Fixed coding prompt, thinking medium | 12.70 s |
-| Fixed coding prompt, thinking high | 13.13 s |
+| Prefill, 23k prompt (cold) | **3,426 tok/s** — TTFT 6.66 s |
+| Prefill, 189k prompt (cold) | **3,423 tok/s** — TTFT 55.2 s |
+| Prefill, 3k prompt (cold) | 1,206 tok/s — TTFT 2.55 s; ~2 s of fixed per-request overhead dominates at this size |
+| Decode, 3k ctx | 65–75 tok/s |
+| Decode, 23k ctx | 78–83 tok/s |
+| Decode, 189k ctx | 74–75 tok/s |
+| Prefix-cache hit, same prompt repeated | TTFT **0.08–0.12 s** at any depth; 19,527 of 19,534 tokens reported cached |
+| Vision (PNG logo, image on GPU) | 2.55 s end to end, TTFT 1.85 s, correct description |
+| Needle at 188k tokens (71.6% of 262k) | **FOUND** — "The secret verification code is 7F3A-91KD." |
+| Coding prompt, thinking off | 15.3 s, 1,207 output tokens (0 reasoning) |
+| Coding prompt, thinking low | 10.1 s, 738 output (225 reasoning) |
+| Coding prompt, thinking medium | 11.5 s, 895 output (260 reasoning) |
+| Coding prompt, thinking high | 48.8 s, 3,956 output (3,089 reasoning) |
+| GPU power, decode | ~330 W average, 380 W peak |
+| GPU power, long prefill | ~430 W average, 449 W peak |
+| VRAM / RAM resident | 23,556 MiB of 24,564; 55 GB of 62 GB |
 | Load from the prepared pack | ~45–60 s |
-| `/v1/models` reports | `context_length` 262,144, modalities text + image |
 
-The wall-clock rows include the model's thinking tokens, so they are the honest
-agent-facing number: what a request costs at each thinking level. Decode tok/s
-was not measured separately on this build.
+**Both curves are flat with depth.** Prefill holds ~3,400 tok/s from 23k to 189k
+tokens and decode stays 65–83 tok/s at every depth measured. That is the 10
+active experts per token: cost per token does not grow with context the way it
+does on a dense model — a dense 27B on the same card drops from 70.8 to 33.2
+tok/s over the same range.
+
+The thinking-level rows are end-to-end wall clock, and output length varies with
+effort: "high" is slow because it writes 3,956 tokens, not because tokens are
+slow. Per-token decode is the same at every level.
 
 ## Ops notes
 
 **Port 8091 is shared with the 27B recipe.** Both recipes default to it; run
 one at a time, or set `PORT=8092` for the second.
 
-**RAM is the binding constraint.** ~52 GB in use of 62 GB. If the box starts
+**RAM is the binding constraint.** ~55 GB in use of 62 GB. If the box starts
 swapping, decode collapses — close the browser before blaming the model. RAM
 usage is checked at start; `FORCE=1` overrides the abort.
 
 **No power cap.** This recipe runs at the card default (450 W on the Ti). The
 350 W knee in [the 27B recipe](../qwen3.8-27b/) was measured on the 27B
-workload; this model streams from RAM and was never swept. `POWER_LIMIT=<watts>
-./scripts/start.sh` applies one if you want to try.
+workload; this model streams from RAM and was never swept. Measured draw: ~330 W
+while decoding, ~430 W during a long prefill — so the 450 W limit only binds on
+big prompts. `POWER_LIMIT=<watts> ./scripts/start.sh` applies a cap if you want
+to try.
+
+**Prefix cache.** The engine caches prompt prefixes: repeat a request and the
+second one starts answering in ~0.1 s instead of re-prefilling 189k tokens
+(55 s). This is what makes an agent loop practical — the system prompt and the
+conversation up to the last turn are already resident. It is also why a
+"cached" TTFT of 0.1 s next to a 55 s cold prefill is not a bug.
 
 **Thinking levels.** The API takes `reasoning_effort` (`none` / `low` /
 `medium` / `high`); Strata maps the names to the model's trained numeric
@@ -189,9 +215,10 @@ client's *off* silently becomes Strata's default `low`.
 - **The drive is part of the recipe.** Shard 2 is random-read per token. A
   DRAM-less QLC drive shared with the OS will land below the published numbers;
   a plain NVMe with DRAM will do better.
-- **The speed numbers are one card, one prompt set.** The prefill figure is a
-  single ~30k-token run; the four timings are one fixed coding task. Treat them
-  as a shape, not a benchmark suite.
+- **The speed numbers are one card, one prompt set.** Two reps per depth, one
+  fixed coding task for the thinking levels, one needle. Treat them as a shape,
+  not a benchmark suite — and note that TTFT includes ~2 s of fixed per-request
+  overhead, which is why the 3k-prompt prefill rate reads low.
 - **RAM headroom is thin.** 62 GB is enough for the model plus a light session;
   it is not enough for the model plus a browser with 40 tabs. Nothing here
   fixes that except more RAM.

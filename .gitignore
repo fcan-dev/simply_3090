@@ -13,3 +13,6 @@ __pycache__/
 # os / logs
 .DS_Store
 *.log
+
+# bench re-run scratch output (dated runs are committed)
+bench/latest.json
